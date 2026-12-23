@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>My expenses</title>
+<link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon.png"><meta name="apple-mobile-web-app-capable" content="yes">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3.28.1/lib/msal-browser.min.js"></script>
+<style>
+:root{color-scheme:light;--bg:#eef3f1;--card:#fff;--ink:#13231f;--soft:#5b6b66;--line:#cdd9d5;--a:#0b6b58;--on:#fff}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101a18;--card:#1a2825;--ink:#e8f1ee;--soft:#9db0aa;--line:#31443f;--a:#54c7ab;--on:#08211b}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0 auto;max-width:640px;padding:16px 16px 96px;background:var(--bg);color:var(--ink);font:16px/1.4 'Bricolage Grotesque',system-ui,sans-serif}
+button,input,select{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;max-width:100%}
+button{cursor:pointer;font-weight:600}
+.main,.on{background:var(--a);color:var(--on)}
+.card,details,dialog{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
+#total{font-size:2.5rem;font-weight:800}
+small,#status{color:var(--soft)}
+.meter{height:10px;background:var(--line);border-radius:5px;overflow:hidden;margin:4px 0}
+.meter i{display:block;height:100%;background:var(--a)}
+.row,summary{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0}
+summary{font-weight:600;cursor:pointer}
+.row button{padding:4px 9px;margin-left:4px}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px}
+.tile{display:flex;flex-direction:column;align-items:center;gap:4px}
+.tile img,.tile b.ph{width:100%;aspect-ratio:1.4;object-fit:contain;background:#fff;color:#13231f;border-radius:8px;display:grid;place-items:center;font-size:2rem}
+.bars{display:flex;align-items:flex-end;gap:8px;height:170px}
+.bars div{flex:1;text-align:center;font-size:.72rem;height:100%;display:flex;flex-direction:column;justify-content:flex-end;min-width:0}
+.bars i{display:block;background:var(--a);border-radius:5px 5px 0 0}
+label{display:block;margin:8px 0}label>input,label>select{display:block;width:100%}
+dialog{width:min(92vw,380px)}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
+nav button{flex:1;border:0;padding:6px 0;font-size:.75rem}nav span{display:block;font-size:1.3rem}
+svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#fab{position:fixed;right:16px;bottom:88px;width:58px;height:58px;border-radius:50%;font-size:2rem;padding:0}
+#toast{position:fixed;left:50%;bottom:160px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:20px}
+#lock{position:fixed;inset:0;z-index:9;background:var(--bg);display:grid;place-content:center;gap:10px;padding:24px}
+#summary details{border:0;padding:0;margin:0}
+</style>
+</head>
+<body>
+<div class="row"><span id="status">Loading…</span><button id="theme" aria-label="Switch light or dark">🌓</button></div>
+<button id="signin" class="main" hidden>Sign in to OneDrive</button>
+<div class="card" id="summary"></div>
+<main id="view"></main>
+<nav id="nav"></nav>
+<button id="fab" class="main" aria-label="Add expense">+</button><div id="toast" hidden></div>
+<div id="lock" hidden><b>Enter your PIN</b><input id="pin" type="password" inputmode="numeric" maxlength="8"><button id="unlock" class="main">Unlock</button></div>
+<dialog id="dlg"><form id="form"></form></dialog>
+<script>
+// Paste your Application (client) ID between the quotes to turn on OneDrive saving.
+const CLIENT_ID = '';
+const ROOT = 'https://graph.microsoft.com/v1.0/me/drive/';
+const FILE = ROOT + 'root:/MyExpenses.xlsx';
+const DEFAULTS = [['Groceries','🛒','#2e9e5b'],['Utilities','💡','#e0a100'],['Rent','🏠','#7a5cc7'],['Transport','🚗','#2f7fd1'],['Health','💊','#d9486e'],['Household','🧹','#0f9d9a'],['Dining','🍽️','#e8702a'],['Other','📦','#7d8a86']].map(([Name,Icon,Color]) => ({Name,Icon,Color,Budget:0}));
+const cats = () => data.Categories.map(c => c.Name);
+const cat = n => data.Categories.find(c => c.Name === n) || {Icon:'📦', Color:'#7d8a86'};
+const METHODS = ['Card','Cash','Bank transfer','Other'];
+const SHEETS = {Expenses:['Date','Shop','Amount','Category','Method','Note','Receipt','PaidBy','Split','Settled','ID'], Categories:['Name','Icon','Color','Budget'], Income:['Month','Amount'], Shops:['ID','Name','Category','Logo'], Recurring:['ID','Shop','Amount','Day','Last','Mode'], Settings:['Budget']};
+const $ = id => document.getElementById(id);
+const blank = () => ({Expenses:[], Shops:[], Recurring:[], Settings:[], Categories:[], Income:[]});
+let showMore = false, data = blank(), etag = null, app, tab = 'Home', period = 'Monthly', editing = false, busy = false, ready = false, q = {text:'', from:'', to:''};
+
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const money = n => n.toLocaleString('en-US', {style:'currency', currency:'USD'});
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const sum = l => l.reduce((t, e) => t + Math.round(e.Amount * 100), 0) / 100;
+const iso = d => d.toISOString().slice(0, 10);
+const today = () => { const d = new Date(); return iso(new Date(d - d.getTimezoneOffset() * 6e4)); };
+const shift = (m, n) => { const d = new Date(m + '-01T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() + n); return iso(d).slice(0, 7); };
+const inMonth = m => data.Expenses.filter(e => e.Date.startsWith(m));
+let timer;
+const say = m => { $('status').textContent = m; if (!/^(Saved|Not saved)/.test(m)) return; const t = $('toast'); t.textContent = m; t.hidden = false; clearTimeout(timer); timer = setTimeout(() => t.hidden = true, 2500); };
+const options = (list, v) => list.map(x => `<option ${x === v ? 'selected' : ''}>${esc(x)}</option>`).join('');
+const field = (label, html) => `<label>${label}${html}</label>`;
+
+function clean(d) {
+  const out = {...blank(), ...d};
+  if (d.shops) out.Shops = d.shops; // earlier practice data
+  if (d.expenses) out.Expenses = d.expenses;
+  delete out.shops; delete out.expenses;
+  out.Shops = out.Shops.map(s => ({...s, ID: String(s.ID || uid()), Name: String(s.Name), Category: s.Category || 'Other'}));
+  out.Expenses = out.Expenses.map(e => ({...e, ID: String(e.ID || uid()), Shop: String(e.Shop), Amount: Number(e.Amount) || 0,
+    Date: typeof e.Date === 'number' ? iso(new Date(Math.round((e.Date - 25569) * 864e5))) : String(e.Date),
+    Category: e.Category || (out.Shops.find(s => s.Name === String(e.Shop)) || {}).Category || 'Other'}));
+  if (!out.Categories.length) out.Categories = DEFAULTS.map(c => ({...c}));
+  return out;
+}
+function workbook() {
+  const wb = XLSX.utils.book_new();
+  for (const [n, header] of Object.entries(SHEETS)) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(data[n], {header}), n);
+  return wb;
+}
+async function token() {
+  const req = {scopes:['Files.ReadWrite'], account: app.getAllAccounts()[0]};
+  try { return (await app.acquireTokenSilent(req)).accessToken; }
+  catch (e) { await app.acquireTokenRedirect(req); throw e; }
+}
+const graph = async (url, opt = {}) => fetch(url, {...opt, cache:'no-store', headers:{...opt.headers, Authorization:'Bearer ' + await token()}});
+async function load() {
+  const r = await graph(FILE);
+  if (r.status === 404) { etag = null; return; }
+  if (!r.ok) throw Error('OneDrive error ' + r.status);
+  const item = await r.json();
+  const f = await fetch(item['@microsoft.graph.downloadUrl']);
+  if (!f.ok) throw Error('Could not download the Excel file');
+  data = parse(await f.arrayBuffer()); etag = item.eTag;
+}
+function parse(buf) {
+  const wb = XLSX.read(buf), d = {};
+  for (const n in SHEETS) d[n] = wb.Sheets[n] ? XLSX.utils.sheet_to_json(wb.Sheets[n]) : [];
+  return clean(d);
+}
+const cached = () => JSON.parse(localStorage.getItem('cache') || 'null');
+function keep(pending) {
+  const base = pending ? cached()?.base || [] : data.Expenses.map(e => e.ID);
+  localStorage.setItem('cache', JSON.stringify({data, etag, base, pending}));
+}
+const bytes = () => XLSX.write(workbook(), {type:'array', bookType:'xlsx'});
+const backup = name => graph(`${ROOT}root:/MyExpenses Backups/${name}.xlsx:/content`, {method:'PUT', body: bytes()});
+async function push() {
+  const url = FILE + ':/content' + (etag ? '' : '?@microsoft.graph.conflictBehavior=fail');
+  const r = await graph(url, {method:'PUT', headers: etag ? {'If-Match': etag} : {}, body: bytes()});
+  if (r.status === 412 || r.status === 409) return merge();
+  if (r.status === 423) throw Error('Close the Excel file, then try again');
+  if (!r.ok) throw Error('OneDrive error ' + r.status);
+  etag = (await r.json()).eTag; keep(false);
+  await backup(today()).catch(() => {});
+}
+// The file changed elsewhere: keep a copy of this device's version, then add its new entries to the latest file.
+async function merge() {
+  const mine = data, base = cached()?.base || [];
+  if (!(await backup('unsynced-' + Date.now())).ok) throw Error('Could not protect your changes. Try again');
+  await load();
+  const add = mine.Expenses.filter(e => !base.includes(e.ID) && !data.Expenses.some(x => x.ID === e.ID));
+  data.Expenses.push(...add);
+  alert('The file changed elsewhere. New entries were added to it. Any other changes are in the unsynced backup.');
+  if (add.length) await push(); else keep(false);
+}
+async function save() {
+  if (!CLIENT_ID) return localStorage.setItem('expenses', JSON.stringify(data));
+  keep(true);
+  if (!navigator.onLine) return 'offline';
+  try { await push(); } catch (e) { if (e instanceof TypeError) return 'offline'; throw e; }
+}
+async function change(fn) {
+  if (busy || !ready) { say('Please wait, or sign in first.'); return false; }
+  busy = true; say('Saving…');
+  const before = JSON.stringify(data), old = localStorage.getItem('cache');
+  try { fn(); const result = await save(); say(result === 'offline' ? 'Saved on this device, will sync' : CLIENT_ID ? 'Saved to OneDrive' : 'Saved in this browser'); return true; }
+  catch (e) { data = JSON.parse(before); old ? localStorage.setItem('cache', old) : localStorage.removeItem('cache'); say('Not saved. ' + e.message); alert($('status').textContent); return false; }
+  finally { busy = false; render(); }
+}
+async function sync() {
+  if (!ready || busy || !navigator.onLine || !cached()?.pending) return;
+  busy = true;
+  try { await push(); say('Saved to OneDrive'); } catch (e) { say('Not saved to OneDrive yet. ' + e.message); }
+  busy = false; render();
+}
+addEventListener('online', sync);
+async function backups() {
+  const r = await graph(ROOT + 'root:/MyExpenses Backups:/children?$top=200');
+  const l = r.ok ? (await r.json()).value.sort((a, b) => b.lastModifiedDateTime.localeCompare(a.lastModifiedDateTime)).slice(0, 15) : [];
+  $('backups').innerHTML = l.map(f => `<div class="row"><span>${esc(f.name.replace('.xlsx', ''))}</span><button data-restore="${esc(f.id)}">Restore</button></div>`).join('') || '<p>No backups yet.</p>';
+}
+async function restore(id) {
+  const item = await (await graph(ROOT + 'items/' + id)).json();
+  const copy = parse(await (await fetch(item['@microsoft.graph.downloadUrl'])).arrayBuffer());
+  if (!(await backup('before-restore-' + Date.now())).ok) throw Error('Could not back up the current data');
+  await change(() => data = copy);
+}
+function balances() {
+  const net = {};
+  for (const e of data.Expenses.filter(x => x.Split && !x.Settled)) {
+    const people = String(e.Split).split(',').map(x => x.trim()).filter(Boolean), payer = e.PaidBy || 'Me';
+    net[payer] = (net[payer] || 0) + e.Amount;
+    people.forEach(p => net[p] = (net[p] || 0) - e.Amount / people.length);
+  }
+  const l = Object.entries(net).filter(x => Math.abs(x[1]) > 0.005);
+  return l.length ? l.map(([n, v]) => `<div class="row"><span>${esc(n)} ${v > 0 ? 'is owed' : 'owes'}</span><b>${money(Math.abs(v))}</b></div>`).join('') + '<button data-settle="1">Mark all settled</button>' : '<p>Nothing owed.</p>';
+}
+function monthly(m) {
+  const now = totals(inMonth(m), 'Category'), then = Object.fromEntries(totals(inMonth(shift(m, -1)), 'Category')), cur = Object.fromEntries(now);
+  const moves = [...new Set([...Object.keys(cur), ...Object.keys(then)])].map(n => [n, (cur[n] || 0) - (then[n] || 0)]).filter(x => x[1]).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 3);
+  return `<p>Biggest: ${now.slice(0, 3).map(([n, v]) => `${esc(n)} ${money(v)}`).join(', ') || 'nothing yet'}</p><p>Changes from last month: ${moves.map(([n, v]) => `${esc(n)} ${v > 0 ? '▲' : '▼'} ${money(Math.abs(v))}`).join(', ') || 'none'}</p>`;
+}
+async function importCsv(file) {
+  const wb = XLSX.read(await file.text(), {type:'string', raw:true});
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {defval:''});
+  const keys = Object.keys(rows[0] || {}), col = re => keys.find(k => re.test(k));
+  const dk = col(/date/i), nk = col(/desc|payee|merchant|name/i), debit = col(/debit/i), ak = debit || col(/amount/i);
+  if (!dk || !nk || !ak) return alert('The CSV needs date, description and amount columns.');
+  const num = v => Number(String(v).replace(/[$,\s]/g, '').replace(/^\((.*)\)$/, '-$1')) || 0;
+  const neg = !debit && rows.some(r => num(r[ak]) < 0), pad = x => String(x).padStart(2, '0'), seen = [...data.Expenses], add = [];
+  for (const r of rows) {
+    const v = num(r[ak]), t = String(r[dk]).trim(), us = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
+    const date = us ? `${us[3].length === 2 ? '20' : ''}${us[3]}-${pad(us[1])}-${pad(us[2])}` : t.slice(0, 10);
+    if (!v || (neg && v > 0) || !/^\d{4}-\d\d-\d\d$/.test(date)) continue;
+    const text = String(r[nk]).trim(), shop = data.Shops.find(x => text.toLowerCase().includes(x.Name.toLowerCase()));
+    const e = {Date: date, Shop: shop ? shop.Name : text, Amount: Math.abs(v), Category: shop ? shop.Category : 'Other', Method:'Bank transfer', Note:'Imported', ID: uid() + add.length};
+    const i = seen.findIndex(x => x.Date === e.Date && x.Shop === e.Shop && x.Amount === e.Amount);
+    if (i >= 0) seen.splice(i, 1); else add.push(e);
+  }
+  if (!add.length) return alert('No new expenses found.');
+  open(`<h3>Import ${add.length} expenses, ${money(sum(add))}?</h3>${add.slice(0, 5).map(e => `<div>${e.Date} ${esc(e.Shop)} ${money(e.Amount)}</div>`).join('')}`, () => change(() => data.Expenses.push(...add)));
+}
+const hash = async t => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)))).join('.');
+function lock() { if (localStorage.getItem('pin')) { $('dlg').close(); $('pin').value = ''; $('lock').hidden = false; } }
+$('unlock').onclick = async () => { if (await hash($('pin').value) === localStorage.getItem('pin')) $('lock').hidden = true; else { $('pin').value = ''; $('pin').placeholder = 'Wrong PIN'; } };
+let away = 0;
+document.addEventListener('visibilitychange', () => { if (document.hidden) away = Date.now(); else if (away && Date.now() - away > 60000) lock(); });
+$('fab').onclick = () => {
+  if (!data.Shops.length) { tab = 'Add shop'; return render(); }
+  $('form').onsubmit = null;
+  $('form').innerHTML = '<h3>Where did you spend?</h3>' + data.Shops.map(x => `<button type="button" data-quick="${esc(x.ID)}">${esc(x.Name)}</button> `).join('') + '<p><button type="button" data-close>Cancel</button></p>';
+  $('dlg').showModal();
+};
+document.addEventListener('change', async ev => { if (ev.target.id === 'csv' && ev.target.files[0]) { await importCsv(ev.target.files[0]); ev.target.value = ''; } });
+
+// Adds any recurring bill that has fallen due since it was last added.
+function due() {
+  const now = today(), rows = [], marks = [];
+  for (const r of data.Recurring.filter(x => x.Mode !== 'remind')) {
+    for (let m = shift(r.Last, 1); m <= now.slice(0, 7); m = shift(m, 1)) {
+      const last = new Date(Date.UTC(+m.slice(0, 4), +m.slice(5), 0)).getUTCDate();
+      const date = m + '-' + String(Math.min(r.Day, last)).padStart(2, '0');
+      if (date > now) break;
+      const shop = data.Shops.find(s => s.Name === r.Shop);
+      rows.push({Date: date, Shop: r.Shop, Amount: Number(r.Amount), Category: shop ? shop.Category : 'Other', Method:'Bank transfer', Note:'Recurring', ID: uid()});
+      marks.push([r.ID, m]);
+    }
+  }
+  if (rows.length) return change(() => { data.Expenses.push(...rows); marks.forEach(([id, m]) => data.Recurring.find(r => r.ID === id).Last = m); });
+}
+
+const bars = list => { const max = Math.max(...list.map(x => x[1]), 1);
+  return list.map(([n, v]) => `<div class="row"><span>${esc(n)}</span><span>${money(v)}</span></div><div class="meter"><i style="width:${v / max * 100}%"></i></div>`).join(''); };
+const totals = (l, key) => Object.entries(l.reduce((o, e) => ((o[e[key]] ||= []).push(e), o), {})).map(([n, x]) => [n, sum(x)]).sort((a, b) => b[1] - a[1]);
+const dueDate = r => { const m = shift(r.Last, 1), n = new Date(Date.UTC(+m.slice(0, 4), +m.slice(5), 0)).getUTCDate(); return m + '-' + String(Math.min(r.Day, n)).padStart(2, '0'); };
+const incomeFor = m => Number((data.Income.filter(x => x.Month <= m).sort((a, b) => a.Month.localeCompare(b.Month)).pop() || {}).Amount) || 0;
+function reminders() {
+  const limit = iso(new Date(Date.parse(today()) + 7 * 864e5));
+  const l = data.Recurring.filter(r => r.Mode === 'remind' && dueDate(r) <= limit).sort((a, b) => dueDate(a).localeCompare(dueDate(b)));
+  return l.length ? `<div class="card"><b>Bills due</b>${l.map(r => `<div class="row"><span>${esc(r.Shop)}, about ${money(Number(r.Amount))}<br><small>${dueDate(r) < today() ? '⚠️ Overdue, ' : ''}${dueDate(r)}</small></span><button data-paid="${esc(r.ID)}">Mark paid</button></div>`).join('')}</div>` : '';
+}
+function donut(month) {
+  const l = totals(inMonth(month), 'Category'), all = sum(inMonth(month));
+  if (!all) return '<p>No spending this month yet.</p>';
+  let at = 0;
+  const stops = l.map(([n, v]) => `${cat(n).Color} ${at}% ${at += v / all * 100}%`).join();
+  return `<div style="width:180px;height:180px;margin:12px auto;border-radius:50%;background:conic-gradient(${stops});mask:radial-gradient(circle,#0000 52px,#000 53px)"></div>` + l.map(([n, v]) => `<div class="row"><span><span style="color:${cat(n).Color}">●</span> ${cat(n).Icon} ${esc(n)}</span><span>${money(v)} (${Math.round(v / all * 100)}%)</span></div>`).join('');
+}
+const entry = e => `<div class="row" style="border-left:4px solid ${cat(e.Category).Color};padding-left:8px"><span>${cat(e.Category).Icon} ${esc(e.Shop)} <b>${money(e.Amount)}</b><br><small>${esc([e.Date, e.Category, e.Method, e.Note].filter(Boolean).join(' · '))}</small></span><span style="white-space:nowrap">${e.Receipt ? `<button data-receipt="${esc(e.Receipt)}" aria-label="View receipt">🧾</button>` : ''}<button data-edit="${esc(e.ID)}" aria-label="Edit">✏️</button><button data-del="${esc(e.ID)}" aria-label="Delete">🗑️</button></span></div>`;
+
+function periodKey(date) {
+  if (period === 'Yearly') return date.slice(0, 4);
+  if (period === 'Monthly') return date.slice(0, 7);
+  const d = new Date(date + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() - (d.getUTCDay() + 6) % 7);
+  return iso(d);
+}
+function history() {
+  const t = q.text.toLowerCase();
+  const l = data.Expenses.filter(e => [e.Shop, e.Category, e.Note, e.Method, e.Amount].join(' ').toLowerCase().includes(t) && (!q.from || e.Date >= q.from) && (!q.to || e.Date <= q.to)).sort((a, b) => b.Date.localeCompare(a.Date));
+  $('results').innerHTML = `<p><b>${l.length} found, ${money(sum(l))}</b></p>` + l.map(entry).join('');
+}
+function render() {
+  const m = today().slice(0, 7), now = sum(inMonth(m)), prev = sum(inMonth(shift(m, -1))), diff = now - prev;
+  const budget = Number((data.Settings[0] || {}).Budget) || 0, pct = budget ? now / budget * 100 : 0;
+  $('summary').innerHTML = `<small>Spent this month</small><div id="total">${money(now)}</div><div>${diff >= 0 ? '▲' : '▼'} ${money(Math.abs(diff))} ${diff >= 0 ? 'more' : 'less'} than all of last month${prev ? ` (${Math.round(Math.abs(diff) / prev * 100)}%)` : ''}</div>` +
+    (budget ? `<div class="meter keep"><i style="width:${Math.min(pct, 100)}%;background:${pct >= 100 ? '#d23b3b' : pct >= 80 ? '#e09a1a' : ''}"></i></div><small class="keep">${pct >= 100 ? `⚠️ Over budget by ${money(now - budget)}` : `${pct >= 80 ? '⚠️ Close to limit: ' : ''}${money(budget - now)} left of ${money(budget)}`}</small>` : '');
+  const last = shift(m, -12), ly = sum(inMonth(last)), inc = incomeFor(m);
+  $('summary').innerHTML += `<div><small>Same month last year: ${ly ? `${money(ly)} (${now >= ly ? '▲' : '▼'} ${money(Math.abs(now - ly))})` : 'no data'}</small></div>` + (inc ? `<div><b>${money(inc - now)}</b> left from ${money(inc)} income</div>` : '') +
+    data.Categories.filter(c => Number(c.Budget) > 0).map(c => { const v = sum(inMonth(m).filter(e => e.Category === c.Name)), p = v / c.Budget * 100; return `<small>${c.Icon} ${esc(c.Name)}: ${money(v)} of ${money(Number(c.Budget))}${p >= 100 ? ' ⚠️ over' : p >= 80 ? ' ⚠️ close' : ''}</small><div class="meter"><i style="width:${Math.min(p, 100)}%;background:${c.Color}"></i></div>`; }).join('');
+  const box = $('summary'), more = document.createElement('details');
+  more.innerHTML = '<summary>Details</summary>'; more.open = showMore; more.ontoggle = () => showMore = more.open;
+  [...box.children].slice(2).filter(n => !n.classList.contains('keep')).forEach(n => more.append(n));
+  box.append(more);
+  $('nav').innerHTML = [['Home','M3 11l9-8 9 8M5 10v10h14V10'],['Add shop','M12 5v14M5 12h14'],['Reports','M5 20V10M12 20V4M19 20v-7'],['History','M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4'],['More','M4 7h16M4 12h16M4 17h16']].map(([t, i]) => `<button data-tab="${t}" class="${t === tab ? 'on' : ''}"><svg viewBox="0 0 24 24"><path d="${i}"/></svg><br>${t}</button>`).join('');
+  const v = $('view');
+  if (tab === 'Home') v.innerHTML = reminders() + `<div id="grid">${[...data.Shops].sort((a, b) => data.Expenses.filter(e => e.Shop === b.Name).length - data.Expenses.filter(e => e.Shop === a.Name).length).map(s => `<button class="tile" data-shop="${esc(s.ID)}">${s.Logo ? `<img src="${esc(s.Logo)}" alt="">` : `<b class="ph">${esc(s.Name[0])}</b>`}<span>${esc(s.Name)}</span><small>${money(sum(inMonth(m).filter(e => e.Shop === s.Name)))} this month</small></button>`).join('')}</div><p><button id="editShops">${editing ? 'Done editing' : 'Edit shops'}</button> <small>${editing ? 'Tap a shop to change or remove it.' : data.Shops.length ? '' : 'Start in Add shop.'}</small></p>`;
+  if (tab === 'Add shop') { v.innerHTML = `<div class="card"><form id="addShop">${shopFields({})}<button class="main">Add shop</button></form></div>`; }
+  if (tab === 'Reports') {
+    const months = [-5,-4,-3,-2,-1,0].map(n => shift(m, n)), vals = months.map(x => sum(inMonth(x))), max = Math.max(...vals, 1);
+    const groups = data.Expenses.reduce((o, e) => ((o[periodKey(e.Date)] ||= []).push(e), o), {});
+    v.innerHTML = `<div class="card"><b>Monthly summary</b>${monthly(m)}</div><div class="card"><b>Split balances</b>${balances()}</div><div class="card"><b>This month by category</b>${donut(m)}</div><div class="card"><b>Income and savings</b>${months.map((x, i) => `<div class="row"><span>${x}</span><span>${incomeFor(x) ? `${money(incomeFor(x))} − ${money(vals[i])} = <b>${money(incomeFor(x) - vals[i])}</b>` : 'no income set'}</span></div>`).join('')}</div><div class="card"><b>Last 6 months</b><div class="bars">${months.map((x, i) => `<div>${money(vals[i]).replace(/\.\d\d$/, '')}<i style="height:${vals[i] / max * 75}%"></i>${new Date(x + '-02').toLocaleDateString('en-US', {month:'short'})}</div>`).join('')}</div></div>` +
+      ['Weekly','Monthly','Yearly'].map(p => `<button data-period="${p}" class="${p === period ? 'on' : ''}">${p}</button> `).join('') +
+      Object.keys(groups).sort().reverse().map((k, i) => `<details ${i ? '' : 'open'}><summary><span>${period === 'Weekly' ? 'Week of ' : ''}${k}</span><span>${money(sum(groups[k]))}</span></summary><h4>By shop</h4>${bars(totals(groups[k], 'Shop'))}<h4>By category</h4>${bars(totals(groups[k], 'Category'))}</details>`).join('');
+  }
+  if (tab === 'History') {
+    v.innerHTML = `<div class="card">${field('Search', `<input data-q="text" value="${esc(q.text)}">`)}${field('From', `<input type="date" data-q="from" value="${q.from}">`)}${field('To', `<input type="date" data-q="to" value="${q.to}">`)}</div><div id="results"></div>`;
+    history();
+  }
+  if (tab === 'More') v.innerHTML = `<div class="card"><form id="budget">${field('Monthly budget ($, 0 for none)', `<input name="b" type="number" min="0" step="0.01" value="${budget}">`)}<button class="main">Save budget</button></form></div>
+    <div class="card"><b>Recurring bills and reminders</b>${data.Recurring.map(r => `<div class="row"><span>${esc(r.Shop)}, ${money(Number(r.Amount))} on day ${r.Day}${r.Mode === 'remind' ? ' (reminder)' : ''}</span><button data-unrec="${esc(r.ID)}">🗑️</button></div>`).join('')}
+    ${data.Shops.length ? `<form id="recurring">${field('Bill', `<select name="s">${options(data.Shops.map(s => s.Name))}</select>`)}${field('Amount ($)', '<input name="a" type="number" min="0.01" step="0.01" required>')}${field('Day of month', '<input name="d" type="number" min="1" max="31" required>')}${field('Type', '<select name="t"><option value="auto">Add automatically</option><option value="remind">Remind me</option></select>')}<small>If that day has passed this month, it starts next month.</small><br><button class="main">Add bill</button></form>` : '<p>Add a shop or bill first.</p>'}</div>
+    <div class="card"><form id="income">${field('Income this month ($), carries forward', `<input name="i" type="number" min="0" step="0.01" value="${incomeFor(m)}">`)}<button class="main">Save income</button></form></div>
+    <div class="card"><b>Categories</b>${data.Categories.map(c => `<div class="row"><span style="color:${c.Color}">${c.Icon} ${esc(c.Name)}</span><span><button data-cat="${esc(c.Name)}">✏️</button>${c.Name !== 'Other' ? ` <button data-uncat="${esc(c.Name)}">🗑️</button>` : ''}</span></div>`).join('')}<button data-cat="">Add category</button></div>
+    <div class="card"><b>Accent colour</b><br>${Object.keys(ACCENTS).map(n => `<button data-accent="${n}" style="background:${ACCENTS[n][0]};color:#fff">${n}</button> `).join('')}</div>
+    <div class="card"><b>Import bank CSV</b><input id="csv" type="file" accept=".csv"></div>
+    <div class="card"><b>Backups</b><br>${CLIENT_ID ? '<button data-backups="1">Show backups</button><div id="backups"></div>' : 'Needs OneDrive sign-in.'}</div>
+    <div class="card"><b>PIN lock</b><br><button data-pin="set">Set PIN</button> <button data-pin="off">Turn off</button></div>
+    <div class="card"><b>Install on your phone</b><p>iPhone: in Safari, tap Share, then Add to Home Screen. Android: in Chrome, open the menu, then Add to Home screen.</p></div>`;
+}
+function catForm(c) {
+  const fixed = c?.Name === 'Other';
+  open(field('Name', `<input name="n" required maxlength="30" value="${esc(c?.Name)}" ${fixed ? 'readonly' : ''}>`) + field('Icon (emoji)', `<input name="i" maxlength="8" value="${esc(c?.Icon || '🏷️')}">`) + field('Colour', `<input name="col" type="color" value="${c?.Color || '#2f7fd1'}">`) + field('Monthly budget ($, 0 for none)', `<input name="b" type="number" min="0" step="0.01" value="${c?.Budget || 0}">`), f => {
+    const row = {Name: f.n.value.trim(), Icon: esc(f.i.value) || '🏷️', Color: f.col.value, Budget: Number(f.b.value)};
+    if (!row.Name || data.Categories.some(x => x.Name !== c?.Name && x.Name.toLowerCase() === row.Name.toLowerCase())) { alert('Enter a new category name.'); return false; }
+    return change(() => {
+      if (!c) return data.Categories.push(row);
+      data.Categories = data.Categories.map(x => x.Name === c.Name ? row : x);
+      [...data.Shops, ...data.Expenses].forEach(x => { if (x.Category === c.Name) x.Category = row.Name; });
+    });
+  });
+}
+function shopFields(s) {
+  return field('Shop or bill name', `<input name="n" required maxlength="40" value="${esc(s.Name)}">`) + field('Category', `<select name="c">${options(cats(), s.Category)}</select>`) + field('Logo image (optional)', '<input name="logo" type="file" accept="image/*">');
+}
+function open(html, onSave) {
+  $('form').innerHTML = html + '<p><button class="main">Save</button> <button type="button" data-close>Cancel</button></p>';
+  $('form').onsubmit = async ev => { ev.preventDefault(); const btn = ev.submitter; btn.disabled = true;
+    try { if (await onSave(ev.target.elements)) $('dlg').close(); } catch (e) { alert(e.message); }
+    btn.disabled = false; };
+  $('dlg').showModal();
+}
+async function image(file, size) {
+  const img = new Image(); img.src = URL.createObjectURL(file); await img.decode();
+  const k = Math.min(1, size / Math.max(img.width, img.height)), c = document.createElement('canvas'), x = c.getContext('2d');
+  c.width = img.width * k; c.height = img.height * k;
+  x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height);
+  URL.revokeObjectURL(img.src);
+  return c;
+}
+function expenseForm(e, isNew, bill) {
+  open(`<h3>${esc(e.Shop)}</h3>` + field('Visit date', `<input name="date" type="date" required value="${esc(e.Date)}">`) + field('Amount spent ($)', `<input name="amt" type="number" min="0.01" step="0.01" inputmode="decimal" required value="${e.Amount || ''}">`) +
+    field('Category', `<select name="c">${options(cats(), e.Category)}</select>`) + field('Payment method', `<select name="pay">${options(METHODS, e.Method)}</select>`) + field('Note', `<input name="note" maxlength="100" value="${esc(e.Note)}">`) +
+    field('Paid by', `<input name="paid" value="${esc(e.PaidBy || 'Me')}">`) + field('Split equally between (names, include yourself if sharing)', `<input name="split" placeholder="Me, Alex" value="${esc(e.Split)}">`) +
+    (CLIENT_ID ? field(e.Receipt ? 'Replace receipt photo' : 'Receipt photo', '<input name="photo" type="file" accept="image/*">') : '<small>Receipt photos need OneDrive sign-in.</small>'), async f => {
+    const row = {...e, Date: f.date.value, Amount: Number(f.amt.value), Category: f.c.value, Method: f.pay.value, Note: f.note.value.trim(), PaidBy: f.paid.value.trim(), Split: f.split.value.trim()};
+    const photo = f.photo && f.photo.files[0];
+    if (photo) {
+      say('Uploading receipt…');
+      const blob = await new Promise(async done => (await image(photo, 1600)).toBlob(done, 'image/jpeg', 0.8));
+      const r = await graph(`${ROOT}root:/MyExpenses Receipts/${uid()}.jpg:/content`, {method:'PUT', body: blob});
+      if (!r.ok) throw Error('Receipt upload failed: ' + r.status);
+      row.Receipt = (await r.json()).id;
+    }
+    return change(() => { if (bill) { const r = data.Recurring.find(x => x.ID === bill); r.Last = shift(r.Last, 1); } if (isNew) data.Expenses.push(row); else data.Expenses = data.Expenses.map(x => x.ID === row.ID ? row : x); });
+  });
+}
+async function putShop(f, old) {
+  const name = f.n.value.trim(), file = f.logo.files[0];
+  if (!name || data.Shops.some(s => s.ID !== old?.ID && s.Name.toLowerCase() === name.toLowerCase())) { alert('Enter a name you haven’t used.'); return false; }
+  const Logo = file ? (await image(file, 128)).toDataURL('image/jpeg', 0.8) : old?.Logo || '';
+  const shop = {ID: old?.ID || uid(), Name: name, Category: f.c.value, Logo};
+  return change(() => {
+    if (!old) return data.Shops.push(shop);
+    data.Shops = data.Shops.map(s => s.ID === shop.ID ? shop : s);
+    [...data.Expenses, ...data.Recurring].forEach(x => { if (x.Shop === old.Name) x.Shop = name; });
+  });
+}
+
+document.addEventListener('submit', async ev => {
+  const id = ev.target.id, f = ev.target.elements;
+  if (!['addShop','budget','recurring','income'].includes(id)) return;
+  ev.preventDefault();
+  if (id === 'addShop') { try { if (await putShop(f)) { tab = 'Home'; render(); } } catch { alert('That image could not be read.'); } }
+  if (id === 'income') { const Month = today().slice(0, 7); change(() => data.Income = [...data.Income.filter(x => x.Month !== Month), {Month, Amount: Number(f.i.value)}]); }
+  if (id === 'budget') change(() => data.Settings = [{Budget: Number(f.b.value)}]);
+  if (id === 'recurring') {
+    const day = Number(f.d.value), now = today(), m = now.slice(0, 7);
+    const row = {ID: uid(), Shop: f.s.value, Amount: Number(f.a.value), Day: day, Mode: f.t.value, Last: day < +now.slice(8) ? m : shift(m, -1)};
+    if (await change(() => data.Recurring.push(row))) await due();
+  }
+});
+document.addEventListener('input', ev => { const k = ev.target.dataset.q; if (k) { q[k] = ev.target.value; history(); } });
+document.addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  const d = b.dataset;
+  if ((d.del || d.unrec || d.remove || 'uncat' in d) && b.textContent !== 'Sure?') { b.textContent = 'Sure?'; return; }
+  if ('cat' in d) catForm(data.Categories.find(c => c.Name === d.cat));
+  if ('uncat' in d) change(() => { data.Categories = data.Categories.filter(c => c.Name !== d.uncat); [...data.Shops, ...data.Expenses].forEach(x => { if (x.Category === d.uncat) x.Category = 'Other'; }); });
+  if (d.accent) { try { localStorage.setItem('accent', d.accent); } catch {} paint(); }
+  if (d.paid) { const r = data.Recurring.find(x => x.ID === d.paid), sh = data.Shops.find(x => x.Name === r.Shop); expenseForm({Date: today(), Shop: r.Shop, Amount: r.Amount, Category: sh ? sh.Category : 'Other', Method:'Card', ID: uid()}, true, r.ID); }
+  if (d.quick) { const x = data.Shops.find(y => y.ID === d.quick); $('dlg').close(); expenseForm({Date: today(), Shop: x.Name, Category: x.Category, Method:'Card', ID: uid()}, true); }
+  if (d.settle) { if (b.textContent !== 'Sure?') b.textContent = 'Sure?'; else change(() => data.Expenses.forEach(e => { if (e.Split) e.Settled = 1; })); }
+  if (d.backups) backups().catch(() => say('Backups need a connection.'));
+  if (d.restore) { if (b.textContent !== 'Sure?') b.textContent = 'Sure?'; else restore(d.restore).catch(e => alert('Restore failed. ' + e.message)); }
+  if (d.pin === 'off') { localStorage.removeItem('pin'); say('Saved: PIN off'); }
+  if (d.pin === 'set') open(field('New PIN (4 to 8 digits)', '<input name="p" type="password" inputmode="numeric" pattern="[0-9]{4,8}" required>'), async f => { localStorage.setItem('pin', await hash(f.p.value)); say('Saved: PIN set'); return true; });
+  if (d.tab) { tab = d.tab; render(); }
+  if (d.period) { period = d.period; render(); }
+  if (b.id === 'editShops') { editing = !editing; render(); }
+  if ('close' in d) $('dlg').close();
+  if (d.shop) {
+    const s = data.Shops.find(x => x.ID === d.shop);
+    if (editing) open(shopFields(s) + `<button type="button" data-remove="${esc(s.ID)}">Remove shop</button>`, f => putShop(f, s));
+    else expenseForm({Date: today(), Shop: s.Name, Category: s.Category, Method:'Card', ID: uid()}, true);
+  }
+  if (d.edit) expenseForm(data.Expenses.find(e => e.ID === d.edit));
+  if (d.del) change(() => data.Expenses = data.Expenses.filter(e => e.ID !== d.del));
+  if (d.unrec) change(() => data.Recurring = data.Recurring.filter(r => r.ID !== d.unrec));
+  if (d.remove) { $('dlg').close(); change(() => { const s = data.Shops.find(x => x.ID === d.remove); data.Recurring = data.Recurring.filter(r => r.Shop !== s.Name); data.Shops = data.Shops.filter(x => x !== s); }); }
+  if (d.receipt) {
+    const w = window.open();
+    graph(ROOT + 'items/' + d.receipt).then(r => r.json()).then(i => w.location = i['@microsoft.graph.downloadUrl']).catch(() => { w.close(); say('Could not open the receipt.'); });
+  }
+});
+const ACCENTS = {Teal:['#0b6b58','#54c7ab'], Blue:['#1d5fbf','#7fb2ff'], Purple:['#6b3fb5','#bda2f5'], Rose:['#b02a5b','#ff94b8']};
+function paint() {
+  let n; try { n = localStorage.getItem('accent'); } catch {}
+  const root = document.documentElement;
+  root.style.setProperty('--a', (ACCENTS[n] || ACCENTS.Teal)[root.dataset.theme === 'dark' ? 1 : 0]);
+}
+function theme(t) { document.documentElement.dataset.theme = t; paint(); }
+let saved; try { saved = localStorage.getItem('theme'); } catch {}
+theme(saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+$('theme').onclick = () => { theme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); try { localStorage.setItem('theme', document.documentElement.dataset.theme); } catch {} };
+
+(async () => {
+  data = clean({});
+  lock(); render();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  try {
+    if (!CLIENT_ID) {
+      data = clean(JSON.parse(localStorage.getItem('expenses')) || {});
+      say('Practice mode: saved in this browser only');
+    } else {
+      app = new msal.PublicClientApplication({auth:{clientId: CLIENT_ID, authority:'https://login.microsoftonline.com/common', redirectUri: location.origin + location.pathname}, cache:{cacheLocation:'localStorage'}});
+      await app.initialize();
+      await app.handleRedirectPromise();
+      if (!app.getAllAccounts().length) {
+        say('Sign in to load your expenses.');
+        $('signin').hidden = false;
+        $('signin').onclick = () => app.loginRedirect({scopes:['Files.ReadWrite']});
+        return;
+      }
+      const c = cached();
+      if (c && (c.pending || !navigator.onLine)) { data = clean(c.data); etag = c.etag; say('Using the copy on this device'); }
+      else { await load(); keep(false); say('Connected to OneDrive'); }
+    }
+    ready = true; render(); await sync(); await due();
+  } catch (e) { say('Could not load your data. ' + e.message); }
+})();
+</script>
+</body>
+</html>
