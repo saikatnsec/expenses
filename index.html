@@ -52,7 +52,7 @@ svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 <dialog id="dlg"><form id="form"></form></dialog>
 <script>
 // Paste your Application (client) ID between the quotes to turn on OneDrive saving.
-const CLIENT_ID = '';
+const CLIENT_ID = '2394d03a-a888-4593-92c4-12e03fa392df';
 const ROOT = 'https://graph.microsoft.com/v1.0/me/drive/';
 const FILE = ROOT + 'root:/MyExpenses.xlsx';
 const DEFAULTS = [['Groceries','🛒','#2e9e5b'],['Utilities','💡','#e0a100'],['Rent','🏠','#7a5cc7'],['Transport','🚗','#2f7fd1'],['Health','💊','#d9486e'],['Household','🧹','#0f9d9a'],['Dining','🍽️','#e8702a'],['Other','📦','#7d8a86']].map(([Name,Icon,Color]) => ({Name,Icon,Color,Budget:0}));
