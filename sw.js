@@ -1,5 +1,5 @@
 // Raise the version with every new copy of the app.
-const CACHE = 'expenses-v1.2';
+const CACHE = 'expenses-v1.4';
 const OK = [location.origin, 'https://cdn.sheetjs.com', 'https://cdn.jsdelivr.net', 'https://fonts.googleapis.com', 'https://fonts.gstatic.com'];
 const FILES = ['./', 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js', 'https://cdn.jsdelivr.net/npm/@azure/msal-browser@3.28.1/lib/msal-browser.min.js'];
 const EXTRAS = ['manifest.json', 'icon.png'];
@@ -18,7 +18,9 @@ self.addEventListener('activate', e => e.waitUntil(caches.keys()
 self.addEventListener('fetch', e => {
   const r = e.request;
   if (r.method !== 'GET' || !OK.includes(new URL(r.url).origin)) return;
-  e.respondWith(fetch(r).then(res => {
+  // Ask the server for a fresh copy of this app's own files.
+  const own = new URL(r.url).origin === location.origin;
+  e.respondWith(fetch(own ? r.url : r, own ? {cache: 'no-cache'} : undefined).then(res => {
     if (res.ok || res.type === 'opaque') { const copy = res.clone(); caches.open(CACHE).then(c => c.put(r, copy)); }
     return res;
   }).catch(() => caches.open(CACHE).then(c => c.match(r, {ignoreSearch: true}))));
