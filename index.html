@@ -61,14 +61,14 @@ svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 // Paste your Application (client) ID between the quotes to turn on OneDrive saving.
 const CLIENT_ID = '2394d03a-a888-4593-92c4-12e03fa392df';
 // Raise this and CACHE in sw.js together with every new copy.
-const VERSION = '1.4';
+const VERSION = '1.5';
 const ROOT = 'https://graph.microsoft.com/v1.0/me/drive/';
 const FILE = ROOT + 'root:/MyExpenses.xlsx';
 const DEFAULTS = [['Groceries','🛒','#2e9e5b'],['Utilities','💡','#e0a100'],['Rent','🏠','#7a5cc7'],['Transport','🚗','#2f7fd1'],['Health','💊','#d9486e'],['Household','🧹','#0f9d9a'],['Dining','🍽️','#e8702a'],['Other','📦','#7d8a86']].map(([Name,Icon,Color]) => ({Name,Icon,Color,Budget:0}));
 const cats = () => data.Categories.map(c => c.Name);
 const cat = n => data.Categories.find(c => c.Name === n) || {Icon:'📦', Color:'#7d8a86'};
 const METHODS = ['Card','Cash','Bank transfer','Other'];
-const SHEETS = {Expenses:['Date','Shop','Amount','Category','Method','Note','Receipt','PaidBy','Split','Settled','ID','Tag'], Categories:['Name','Icon','Color','Budget','Keywords','Rollover'], Income:['Month','Amount'], Shops:['ID','Name','Category','Logo'], Recurring:['ID','Shop','Amount','Day','Last','Mode'], Settings:['Budget','Currency']};
+const SHEETS = {Expenses:['Date','Shop','Amount','Category','Method','Note','Receipt','PaidBy','Split','Settled','ID','Tag'], Categories:['Name','Icon','Color','Budget','Keywords','Rollover'], Income:['Month','Amount'], Shops:['ID','Name','Category','Logo','Group'], Recurring:['ID','Shop','Amount','Day','Last','Mode'], Settings:['Budget','Currency']};
 const $ = id => document.getElementById(id);
 const blank = () => ({Expenses:[], Shops:[], Recurring:[], Settings:[], Categories:[], Income:[]});
 let showMore = false, data = blank(), etag = null, app, tab = 'Home', period = 'Monthly', editing = false, busy = false, ready = false, q = {text:'', from:'', to:'', cat:'', method:'', tag:'', split:false}, sel = '';
@@ -355,6 +355,23 @@ function insights(m) {
   return html + `<div class="card"><b>Tags in ${m.slice(0, 4)}</b>${year.length ? totals(year, 'Tag').map(([n, v]) => `<div class="row"><span>${esc(n)}</span><span>${money(v)}</span></div>`).join('') : '<p>No tagged expenses yet.</p>'}</div>`;
 }
 const pick = (label, key, list) => field(label, `<select data-q="${key}"><option value="">All</option>${options(list, q[key])}</select>`);
+const GROUPS = ['Car','Mortgage'];
+let separate = false; try { separate = !!localStorage.getItem('separate'); } catch {}
+// The shop's own setting wins. Otherwise a category or shop named Car or Mortgage counts.
+function groupOf(e) {
+  const set = data.Shops.find(s => s.Name === e.Shop)?.Group;
+  if (set) return GROUPS.includes(set) ? set : '';
+  return GROUPS.find(g => [e.Category, e.Shop].some(n => String(n).trim().toLowerCase() === g.toLowerCase())) || '';
+}
+function splitTotal(m) {
+  const list = inMonth(m), parts = GROUPS.map(g => [g, sum(list.filter(e => groupOf(e) === g))]);
+  const button = `<button data-separate="1" aria-pressed="${separate}">${separate ? 'Include car and mortgage in total' : 'Show car and mortgage separately'}</button>`;
+  if (separate) {
+    $('total').textContent = money(sum(list.filter(e => !groupOf(e))));
+    $('total').previousElementSibling.textContent = 'Spent, without car and mortgage';
+  }
+  $('total').insertAdjacentHTML('afterend', (separate ? parts.map(([g, v]) => `<div class="row"><span>${g}</span><b>${money(v)}</b></div>`).join('') + `<div class="row"><span>All together</span><b>${money(sum(list))}</b></div>` : '') + button);
+}
 function draw() {
   const m = month(), current = today().slice(0, 7), now = sum(inMonth(m)), prev = sum(inMonth(shift(m, -1))), diff = now - prev;
   const budget = Number((data.Settings[0] || {}).Budget) || 0, pct = budget ? now / budget * 100 : 0;
@@ -377,6 +394,7 @@ function draw() {
   [...box.children].slice(2).filter(n => !n.classList.contains('keep')).forEach(n => more.append(n));
   box.append(more);
   box.insertAdjacentHTML('afterbegin', `<div class="row"><button data-month="-1" aria-label="Previous month">‹</button><b>${monthName(m)}</b><button data-month="1" aria-label="Next month" ${m >= current ? 'disabled' : ''}>›</button></div>`);
+  splitTotal(m);
   $('nav').innerHTML = [['Home','M3 11l9-8 9 8M5 10v10h14V10'],['Add shop','M12 5v14M5 12h14'],['Reports','M5 20V10M12 20V4M19 20v-7'],['History','M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4'],['More','M4 7h16M4 12h16M4 17h16']].map(([t, i]) => `<button data-tab="${t}" class="${t === tab ? 'on' : ''}"><svg viewBox="0 0 24 24"><path d="${i}"/></svg><br>${t}</button>`).join('');
   const v = $('view');
   if (tab === 'Home') v.innerHTML = reminders() + `<div id="grid">${data.Shops.map(s => `<button class="tile" data-shop="${esc(s.ID)}">${s.Logo ? `<img src="${esc(s.Logo)}" alt="">` : `<b class="ph">${esc(s.Name[0])}</b>`}<span>${esc(s.Name)}</span><small>${money(sum(inMonth(m).filter(e => e.Shop === s.Name)))} ${m === current ? 'this month' : 'that month'}</small></button>`).join('')}</div><p><button id="editShops">${editing ? 'Done editing' : 'Edit shops'}</button> <small>${editing ? 'Tap a shop to change or remove it.' : data.Shops.length ? '' : 'Start in Add shop.'}</small></p>`;
@@ -535,13 +553,14 @@ document.addEventListener('click', ev => {
   if (b.dataset.size) { compact = !compact; try { localStorage.setItem('compact', compact ? '1' : ''); } catch {} render(); }
   if (b.dataset.report) yearReport($('year').value);
   if (b.dataset.move) moveData();
+  if (b.dataset.separate) { separate = !separate; try { localStorage.setItem('separate', separate ? '1' : ''); } catch {} render(); }
   if (b.dataset.export) exportBackup();
   if (b.dataset.csv) exportCsv();
   if (b.dataset.refresh) refreshApp();
   if (b.dataset.month) { sel = shift(month(), +b.dataset.month); if (sel >= today().slice(0, 7)) sel = ''; render(); }
 });
 function shopFields(s) {
-  return field('Shop or bill name', `<input name="n" required maxlength="40" value="${esc(s.Name)}">`) + field('Category', `<select name="c">${options(cats(), s.Category)}</select>`) + field('Logo image (optional)', '<input name="logo" type="file" accept="image/*">');
+  return field('Shop or bill name', `<input name="n" required maxlength="40" value="${esc(s.Name)}">`) + field('Category', `<select name="c">${options(cats(), s.Category)}</select>`) + field('Logo image (optional)', '<input name="logo" type="file" accept="image/*">') + field('Show under the total as', `<select name="g">${[['', 'Automatic'], ['Car', 'Car'], ['Mortgage', 'Mortgage'], ['None', 'Neither']].map(([v, t]) => `<option value="${v}" ${v === (s.Group || '') ? 'selected' : ''}>${t}</option>`).join('')}</select>`);
 }
 function open(html, onSave) {
   $('form').innerHTML = html + '<p><button class="main">Save</button> <button type="button" data-close>Cancel</button></p>';
@@ -590,7 +609,7 @@ async function putShop(f, old) {
   const name = f.n.value.trim(), file = f.logo.files[0];
   if (!name || data.Shops.some(s => s.ID !== old?.ID && s.Name.toLowerCase() === name.toLowerCase())) { alert('Enter a name you haven’t used.'); return false; }
   const Logo = file ? (await image(file, 128)).toDataURL('image/jpeg', 0.8) : old?.Logo || '';
-  const shop = {ID: old?.ID || uid(), Name: name, Category: f.c.value, Logo};
+  const shop = {ID: old?.ID || uid(), Name: name, Category: f.c.value, Logo, Group: f.g.value};
   return change(() => {
     if (!old) return data.Shops.push(shop);
     data.Shops = data.Shops.map(s => s.ID === shop.ID ? shop : s);
